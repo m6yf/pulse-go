@@ -24,7 +24,8 @@ type WriterConfig struct {
 	Config
 	Batch                         BatchPolicy
 	MaxBatchBytes, MaxMemoryBytes int64
-	MaxRetries                    *int // nil selects three additional HTTP attempts. Zero disables retries.
+	MaxRetries                    *int // Fast retries before slower recovery. Nil selects three. Zero disables all retries.
+	ManualRecovery                bool // Require Resume after exhausting fast retries, including after a restart.
 }
 type writeBatch struct {
 	seq   uint64
@@ -37,6 +38,7 @@ type WriterStatus struct {
 	MemoryBytes, DiskBytes uint64
 	RetriesUsed            uint64
 	Paused                 bool
+	Recovering             bool // The retained head is retrying automatically after the fast retry budget.
 	LastError              error
 	ActiveEndpoint         string
 }
@@ -46,6 +48,7 @@ type Writer struct {
 	c                             *Client
 	cfg                           WriterConfig
 	maxAttempts                   uint64
+	automaticRecovery             bool
 	mu                            sync.Mutex
 	open                          map[destination]*writeBatch
 	ready                         []*writeBatch
@@ -84,7 +87,7 @@ func OpenWriter(cfg WriterConfig) (*Writer, error) {
 	if e != nil {
 		return nil, e
 	}
-	w := &Writer{c: c, cfg: cfg, maxAttempts: 1 + uint64(retries), open: make(map[destination]*writeBatch), changed: make(chan struct{})}
+	w := &Writer{c: c, cfg: cfg, maxAttempts: 1 + uint64(retries), automaticRecovery: retries > 0 && !cfg.ManualRecovery, open: make(map[destination]*writeBatch), changed: make(chan struct{})}
 	e = c.db.View(func(tx *bolt.Tx) error {
 		m, q := tx.Bucket(writerMeta), tx.Bucket(batches)
 		for _, key := range []string{"bytes", "attempts", "rejected"} {
@@ -98,7 +101,7 @@ func OpenWriter(cfg WriterConfig) (*Writer, error) {
 		if msg := m.Get([]byte("paused")); msg != nil {
 			if code := stored(m, "rejected"); code != 0 {
 				w.paused = &RejectedError{int(code), string(msg)}
-			} else {
+			} else if !w.automaticRecovery {
 				w.paused = fmt.Errorf("%w: %s", ErrRetriesExhausted, msg)
 			}
 		}
@@ -264,6 +267,7 @@ func (w *Writer) Status() WriterStatus {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	s := WriterStatus{MemoryBytes: w.bytes, DiskBytes: w.disk, Paused: w.paused != nil, LastError: w.paused}
+	s.Recovering = w.automaticRecovery && w.disk > 0 && w.attempts >= w.maxAttempts && w.paused == nil && w.storageErr == nil
 	if w.attempts > 0 {
 		s.RetriesUsed = w.attempts - 1
 	}

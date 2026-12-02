@@ -88,13 +88,15 @@ pending payloads to disk. Handle its error if the disk cannot accept them.
 On a failed delivery the writer seals its open buffers and syncs the pending
 batches to a local disk FIFO before retrying. A retry preserves the timestamp,
 payload, producer and sequence, even when a voter committed the write and its
-reply was lost. The default permits **three additional HTTP attempts** per
-batch. Set MaxRetries to a pointer to an integer, including zero. Exhaustion
-or a definitive rejection pauses delivery with the batch on disk. The pause
-survives restart. Inspect Status and the error from Flush, correct the
-underlying problem, then call Resume to grant a fresh attempt budget.
-A permanent invalid payload will be rejected again. An outage can outlast
-the retry window.
+reply was lost. The default makes three fast retries. After those retries, the writer keeps the
+batch on disk, requests topology refreshes and retries the same head with
+jittered exponential backoff up to 30 seconds. Flush waits for confirmation
+or its context deadline. Status().Recovering reports this phase. A restart
+resumes the durable FIFO. Set MaxRetries to change the fast retry count.
+Set ManualRecovery to true for a hard attempt limit followed by an explicit
+Resume(). MaxRetries set to zero disables automatic retries. A definitive
+rejection always pauses the retained head until Resume(), including across
+restart.
 
 Default payload limits are 1 MiB per batch, 8 MiB in memory and 64 MiB across
 memory and pending disk data. Size the filesystem for additional database

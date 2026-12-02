@@ -119,6 +119,7 @@ func TestRetryBudgetAndRestart(t *testing.T) {
 		}
 		acknowledge(w, r)
 	})
+	cfg.ManualRecovery = true
 	cfg.Batch = BatchPolicy{MaxEvents: 1}
 	w, e := OpenWriter(cfg)
 	if e != nil {
@@ -320,5 +321,104 @@ func TestBufferedLicenseRefusalNamesLimit(t *testing.T) {
 	var rejected *RejectedError
 	if err := w.Flush(ctx); !errors.As(err, &rejected) || rejected.Status != http.StatusForbidden || rejected.Message != "license_limit: shards" {
 		t.Fatalf("unexpected license refusal: %v", err)
+	}
+}
+
+func TestAutomaticRecoveryKeepsDurableIdentity(t *testing.T) {
+	var mu sync.Mutex
+	var identity string
+	var attempts int
+	cfg := writerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		id := r.Header.Get("Pulse-Producer") + "/" + r.Header.Get("Pulse-Sequence") + "/" + string(b)
+		mu.Lock()
+		defer mu.Unlock()
+		if attempts == 0 {
+			identity = id
+		}
+		if id != identity {
+			t.Errorf("durable retry changed producer, sequence or payload")
+		}
+		attempts++
+		if attempts <= 2 {
+			w.WriteHeader(503)
+			return
+		}
+		acknowledge(w, r)
+	})
+	retries := 1
+	cfg.MaxRetries = &retries
+	w, err := OpenWriter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err = w.WriteEvent([]byte("cpu v=1i 1")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err = w.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := w.Status(); s.DiskBytes != 0 || s.Paused || s.Recovering {
+		t.Fatal(s)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 3 {
+		t.Fatalf("got %d attempts", attempts)
+	}
+}
+
+func TestAutomaticRecoveryOfPreviouslyPausedSpool(t *testing.T) {
+	var healthy atomic.Bool
+	var firstSeq, firstProducer, firstBody string
+	var mu sync.Mutex
+	cfg := writerFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seq, producer := r.Header.Get("Pulse-Sequence"), r.Header.Get("Pulse-Producer")
+		mu.Lock()
+		if firstSeq == "" {
+			firstSeq, firstProducer, firstBody = seq, producer, string(body)
+		} else if seq != firstSeq || producer != firstProducer || string(body) != firstBody {
+			t.Error("changed head on recovery")
+		}
+		mu.Unlock()
+		if !healthy.Load() {
+			w.WriteHeader(503)
+			return
+		}
+		acknowledge(w, r)
+	})
+	zero := 0
+	cfg.MaxRetries = &zero
+	w, err := OpenWriter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = w.WriteEvent([]byte("cpu v=2i 1")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err = w.Flush(ctx); !errors.Is(err, ErrRetriesExhausted) {
+		t.Fatal(err)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	healthy.Store(true)
+	cfg.MaxRetries = nil
+	w, err = OpenWriter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err = w.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if s := w.Status(); s.DiskBytes != 0 || s.Paused {
+		t.Fatal(s)
 	}
 }

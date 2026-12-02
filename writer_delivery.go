@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 
 	"time"
 
@@ -159,7 +160,7 @@ func (w *Writer) run() {
 			w.mu.Unlock()
 			continue
 		}
-		if w.attempts >= w.maxAttempts {
+		if !w.automaticRecovery && w.attempts >= w.maxAttempts {
 			w.pause(ErrRetriesExhausted)
 			w.mu.Unlock()
 			continue
@@ -221,18 +222,44 @@ func (w *Writer) run() {
 			var rejected *RejectedError
 			if errors.As(err, &rejected) {
 				w.pause(rejected)
-			} else if w.attempts >= w.maxAttempts {
+			} else if !w.automaticRecovery && w.attempts >= w.maxAttempts {
 				w.pause(fmt.Errorf("%w: %v", ErrRetriesExhausted, err))
 			}
 		}
 		w.signal()
 		// Allow a leader election to complete during the default retry window.
 		delay := 250 * time.Millisecond << min(w.attempts, 3)
+		if w.automaticRecovery && w.attempts >= w.maxAttempts {
+			// Cap each subsequent recovery probe at 30s and stagger independent writers.
+			ceiling := min(30*time.Second, 4*time.Second<<min(w.attempts-w.maxAttempts, 3))
+			delay = ceiling/2 + rand.N(ceiling/2)
+		}
 		w.mu.Unlock()
+		w.waitRetry(delay)
+	}
+}
+
+// Newly sealed batches can spill during a long outage without bringing the next
+// network attempt forward. The timer is independent of application write rate.
+func (w *Writer) waitRetry(delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
 		select {
 		case <-w.c.ctx.Done():
 			return
-		case <-time.After(delay):
+		case <-timer.C:
+			return
+		case <-w.c.wake:
+			w.mu.Lock()
+			if !w.closed && w.storageErr == nil && w.disk != 0 {
+				_ = w.spill()
+			}
+			stop := w.closed || w.storageErr != nil || w.paused != nil
+			w.mu.Unlock()
+			if stop {
+				return
+			}
 		}
 	}
 }
