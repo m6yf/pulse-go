@@ -9,11 +9,11 @@ give it a persistent spool path in a directory owned by the application.
 Use Go 1.22 or later. From your application module, install the versioned dependency.
 
 ```sh
-go get github.com/m6yf/pulse-go@v0.2.4
+go get github.com/m6yf/pulse-go@v0.2.5
 ```
 
 Import the package as `pulse "github.com/m6yf/pulse-go"`. To try the runnable
-example, clone this repository, check out the `v0.2.4` tag, and run the commands
+example, clone this repository, check out the `v0.2.5` tag, and run the commands
 below from its root. Use a sharded Pulse cluster and a service-account token
 with the writer role. Have the workload's secret manager supply `PULSE_TOKEN`.
 The `users` license grant lets the database owner create that service account.
